@@ -277,6 +277,52 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             "UnitaryKVCacheCoordinator assumes only one kv cache group"
         )
 
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+    ) -> int:
+        return self.single_type_managers[0].get_num_blocks_to_allocate(
+            request_id, num_tokens, new_computed_blocks[0]
+        )
+
+    def save_new_computed_blocks(
+        self, request_id: str, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        self.single_type_managers[0].save_new_computed_blocks(
+            request_id, new_computed_blocks[0]
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_encoder_tokens: int = 0
+    ) -> tuple[list[KVCacheBlock], ...]:
+        return (
+            self.single_type_managers[0].allocate_new_blocks(request_id, num_tokens),
+        )
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        self.single_type_managers[0].cache_blocks(request, num_computed_tokens)
+
+    def free(self, request_id: str) -> None:
+        self.single_type_managers[0].free(request_id)
+
+    def get_num_common_prefix_blocks(self, running_request_id: str) -> list[int]:
+        return [
+            self.single_type_managers[0].get_num_common_prefix_blocks(
+                running_request_id
+            )
+        ]
+
+    def remove_skipped_blocks(self, request_id: str, num_computed_tokens: int) -> None:
+        self.single_type_managers[0].remove_skipped_blocks(
+            request_id, num_computed_tokens
+        )
+
+    def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
+        return (self.single_type_managers[0].req_to_blocks.get(request_id) or [],)
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],

@@ -134,7 +134,8 @@ class Scheduler(SchedulerInterface):
             ) from e
         # Priority queues for requests.
         self.waiting = create_request_queue(self.policy)
-        self.running: list[Request] = []
+        # Running requests.
+        self.running: dict[str, Request] = {}
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -215,12 +216,54 @@ class Scheduler(SchedulerInterface):
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
 
         # For logging.
+    def schedule(self) -> SchedulerOutput:
+        # NOTE(tchopra) on the scheduling algorithm:
+        # There's no "decoding phase" nor "prefill phase" in the scheduler.
+        # Each request just has the num_computed_tokens and
+        # num_tokens_with_spec. num_tokens_with_spec =
+        # len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+        # At each step, the scheduler tries to assign tokens to the requests
+        # so that each request's num_computed_tokens can catch up its
+        # num_tokens_with_spec. This is general enough to cover
+        # chunked prefills, prefix caching, speculative decoding,
+        # and even the "decode-only" optimization (not implemented yet).
+
+        # Schedule the requests.
+        # The requests are scheduled in the following order:
+        # 1. RUNNING requests.
+        # 2. WAITING requests.
+        # 3. RESUMED requests (preempted requests).
+        # This order is chosen to minimize the number of preemptions.
+
+        # Structures for the scheduler output.
+        scheduled_new_reqs: list[Request] = []
+        scheduled_running_reqs: list[Request] = []
+        scheduled_resumed_reqs: list[Request] = []
+        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
+        num_scheduled_tokens: dict[str, int] = {}
+        preempted_reqs: list[Request] = []
+        scheduled_encoder_inputs: dict[str, list[int]] = {}
+        scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+
+        # For logging.
         scheduled_timestamp = time.monotonic()
 
+        # Token budget for the current step.
+        token_budget = self.max_num_scheduled_tokens
+        encoder_compute_budget = self.max_num_encoder_input_tokens
+
         # First, schedule the RUNNING requests.
-        req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
+        # Iterate over a snapshot of values since we might modify the dict
+        # during the preemption loop below.
+        running_requests_snapshot = list(self.running.values())
+        for request in running_requests_snapshot:
+            if token_budget <= 0:
+                break
+
+            # If the request was removed during the allocation/preemption loop
+            # (e.g., preempted or aborted), skip it.
+            if request.request_id not in self.running:
+                continue
 
             num_new_tokens = (
                 request.num_tokens_with_spec
@@ -259,19 +302,7 @@ class Scheduler(SchedulerInterface):
                 )
 
             if num_new_tokens == 0:
-                # The request cannot be scheduled because one of the following
-                # reasons:
-                # 1. No new tokens to schedule. This may happen when
-                #    (1) PP>1 and we have already scheduled all prompt tokens
-                #    but they are not finished yet.
-                #    (2) Async scheduling and the request has reached to either
-                #    its max_total_tokens or max_model_len.
-                # 2. The encoder budget is exhausted.
-                # 3. The encoder cache is exhausted.
-                # NOTE(woosuk): Here, by doing `continue` instead of `break`,
-                # we do not strictly follow the FCFS scheduling policy and
-                # allow the lower-priority requests to be scheduled.
-                req_index += 1
+                # The request cannot be scheduled.
                 continue
 
             # Schedule newly needed KV blocks for the request.
@@ -291,10 +322,10 @@ class Scheduler(SchedulerInterface):
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
-                            self.running,
+                            self.running.values(),
                             key=lambda r: (r.priority, r.arrival_time),
                         )
-                        self.running.remove(preempted_req)
+                        del self.running[preempted_req.request_id]
                         if preempted_req in scheduled_running_reqs:
                             scheduled_running_reqs.remove(preempted_req)
                             token_budget += num_scheduled_tokens[
@@ -316,9 +347,10 @@ class Scheduler(SchedulerInterface):
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += num_tokens_to_restore
-                            req_index -= 1
                     else:
-                        preempted_req = self.running.pop()
+                        # LIFO preemption - preempt the most recently added request
+                        last_req_id = next(reversed(self.running))
+                        preempted_req = self.running.pop(last_req_id)
 
                     self.kv_cache_manager.free(preempted_req)
                     self.encoder_cache_manager.free(preempted_req)
@@ -338,14 +370,13 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 # Cannot schedule this request.
-                break
+                continue
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
             req_to_new_blocks[request.request_id] = new_blocks
             num_scheduled_tokens[request.request_id] = num_new_tokens
             token_budget -= num_new_tokens
-            req_index += 1
 
             # Speculative decode related.
             if request.spec_token_ids:
@@ -550,18 +581,81 @@ class Scheduler(SchedulerInterface):
                 else:
                     num_encoder_tokens = 0
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens + num_external_computed_tokens,
-                    num_new_local_computed_tokens,
-                    new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                )
+                # Try to allocate blocks, with multi-victim preemption loop if needed
+                while True:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens + num_external_computed_tokens,
+                        num_new_local_computed_tokens,
+                        new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                    )
 
+                    if new_blocks is not None:
+                        # Successfully allocated blocks
+                        break
+
+                    # The request cannot be scheduled due to insufficient blocks.
+                    # If using priority scheduling, try to preempt lower-priority running requests.
+                    if self.policy == SchedulingPolicy.PRIORITY and self.running:
+                        # Find the lowest-priority running request
+                        # (max priority value = lowest priority, with arrival_time as tiebreaker)
+                        victim = max(
+                            self.running.values(),
+                            key=lambda r: (r.priority, r.arrival_time),
+                        )
+                        # Only preempt if the victim has lower priority than the waiting request
+                        if victim.priority > request.priority or (
+                            victim.priority == request.priority
+                            and victim.arrival_time > request.arrival_time
+                        ):
+                            # Preempt the victim to make room
+                            del self.running[victim.request_id]
+                            # Remove from scheduled_running_reqs if it was scheduled earlier
+                            if victim in scheduled_running_reqs:
+                                scheduled_running_reqs.remove(victim)
+                                # Also clean up associated state
+                                token_budget += num_scheduled_tokens.pop(victim.request_id, 0)
+                                req_to_new_blocks.pop(victim.request_id, None)
+                                scheduled_spec_decode_tokens.pop(victim.request_id, None)
+                                # Restore encoder budget if the victim had encoder inputs scheduled
+                                preempted_encoder_inputs = scheduled_encoder_inputs.pop(
+                                    victim.request_id, None
+                                )
+                                if preempted_encoder_inputs:
+                                    # Restore encoder compute budget if the preempted
+                                    # request had encoder inputs scheduled in this step.
+                                    num_tokens_to_restore = sum(
+                                        victim.get_num_encoder_tokens(i)
+                                        for i in preempted_encoder_inputs
+                                    )
+                                    encoder_compute_budget += num_tokens_to_restore
+
+                            self.kv_cache_manager.free(victim)
+                            self.encoder_cache_manager.free(victim)
+                            victim.status = RequestStatus.PREEMPTED
+                            victim.num_computed_tokens = 0
+                            victim.num_preemptions += 1
+                            if self.log_stats:
+                                victim.record_event(
+                                    EngineCoreEventType.PREEMPTED, scheduled_timestamp
+                                )
+                            self.waiting.prepend_request(victim)
+                            preempted_reqs.append(victim)
+
+                            # Loop back to retry allocation after preemption
+                            continue
+                        else:
+                            # No suitable victim to preempt
+                            break
+                    else:
+                        # Not using priority scheduling or no running requests
+                        break
+
+                # If we still couldn't allocate blocks after the preemption loop, skip this request
                 if new_blocks is None:
-                    # The request cannot be scheduled.
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -588,8 +682,16 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     continue
 
-                req_index += 1
-                self.running.append(request)
+
+                # Ensure we don't have duplicate request IDs
+                if request.request_id in self.running:
+                    raise ValueError(
+                        f"Request ID {request.request_id} already exists in running queue. "
+                        f"Request IDs must be unique. This indicates either: "
+                        f"1) Duplicate IDs in your requests, or "
+                        f"2) A request being re-added while still running."
+                    )
+                self.running[request.request_id] = request
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
@@ -650,7 +752,7 @@ class Scheduler(SchedulerInterface):
         num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
         with record_function_or_nullcontext("schedule: get_num_common_prefix_blocks"):
             if self.running:
-                any_request = self.running[0]
+                any_request = next(iter(self.running.values()))
                 num_common_prefix_blocks = (
                     self.kv_cache_manager.get_num_common_prefix_blocks(
                         any_request.request_id
@@ -665,7 +767,8 @@ class Scheduler(SchedulerInterface):
             for req in scheduled_new_reqs
         ]
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
-            cached_reqs_data = self._make_cached_request_data(
+            # Make the cached request data.
+            cached_request_data = self._make_cached_request_data(
                 scheduled_running_reqs,
                 scheduled_resumed_reqs,
                 num_scheduled_tokens,
@@ -679,7 +782,7 @@ class Scheduler(SchedulerInterface):
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
-            scheduled_cached_reqs=cached_reqs_data,
+            scheduled_cached_reqs=cached_request_data,
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
@@ -844,6 +947,8 @@ class Scheduler(SchedulerInterface):
         # multiple encoder inputs per request), we need to create temporary
         # trackers for accounting at the encoder input level.
         mm_hashes_to_schedule = set()
+        encoder_inputs_to_schedule: list[int] = []
+        external_load_encoder_input = []
         num_tokens_to_schedule = 0
         for i, mm_feature in enumerate(mm_features):
             start_pos = mm_feature.mm_position.offset
@@ -1111,7 +1216,9 @@ class Scheduler(SchedulerInterface):
 
         # Remove the stopped requests from the running and waiting queues.
         if stopped_running_reqs:
-            self.running = remove_all(self.running, stopped_running_reqs)
+            for req in stopped_running_reqs:
+                if req.request_id in self.running:
+                    del self.running[req.request_id]
         if stopped_preempted_reqs:
             # This is a rare case and unlikely to impact performance.
             self.waiting.remove_requests(stopped_preempted_reqs)
@@ -1200,7 +1307,12 @@ class Scheduler(SchedulerInterface):
 
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
-        for input_id in list(cached_encoder_input_ids):
+        # OPTIMIZATION: Only copy if we actually modify the set.
+        # However, free_encoder_input modifies the set, so we must copy.
+        # But we can use tuple() which is slightly faster than list() for iteration?
+        # Or just keep it as is if the set is small.
+        # Actually, let's look at `free_encoder_input`.
+        for input_id in tuple(cached_encoder_input_ids):
             mm_feature = request.mm_features[input_id]
             start_pos = mm_feature.mm_position.offset
             num_tokens = mm_feature.mm_position.length
@@ -1267,21 +1379,22 @@ class Scheduler(SchedulerInterface):
         valid_requests = []
 
         # First pass: collect requests to remove from queues
-        for req_id in request_ids:
-            request = self.requests.get(req_id)
-            if request is None or request.is_finished():
-                # Invalid request ID.
+        for request_id in request_ids:
+            request = self.requests.get(request_id)
+            if request is None:
                 continue
 
             valid_requests.append(request)
             if request.status == RequestStatus.RUNNING:
-                running_requests_to_remove.add(request)
+                running_requests_to_remove.add(request_id)
             else:
                 waiting_requests_to_remove.append(request)
 
         # Remove all requests from queues at once for better efficiency
-        if running_requests_to_remove:
-            self.running = remove_all(self.running, running_requests_to_remove)
+        for req_id in running_requests_to_remove:
+            if req_id in self.running:
+                del self.running[req_id]
+
         if waiting_requests_to_remove:
             self.waiting.remove_requests(waiting_requests_to_remove)
 

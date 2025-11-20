@@ -103,7 +103,7 @@ def test_schedule(enable_prefix_caching: bool | None, prompt_logprobs: int | Non
     assert len(scheduler.waiting) == 0
     assert len(scheduler.running) == len(requests)
     for i, request in enumerate(requests):
-        assert scheduler.running[i] == request
+        assert scheduler.running[request.request_id] == request
 
 
 def test_schedule_multimodal_requests():
@@ -327,7 +327,7 @@ def test_stop_via_update_from_output():
     for req in requests:
         req.num_computed_tokens = req.num_tokens
         scheduler.requests[req.request_id] = req
-        scheduler.running.append(req)
+        scheduler.running[req.request_id] = req
         req.status = RequestStatus.RUNNING
 
     scheduler_output = SchedulerOutput(
@@ -361,7 +361,7 @@ def test_stop_via_update_from_output():
 
     # Verify first request stopped, second continues
     assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == requests[1].request_id
+    assert list(scheduler.running.values())[0].request_id == requests[1].request_id
     assert requests[0].status == RequestStatus.FINISHED_STOPPED
     assert requests[0].request_id in scheduler.finished_req_ids
     assert list(requests[0].output_token_ids) == [EOS_TOKEN_ID]
@@ -373,7 +373,7 @@ def test_stop_via_update_from_output():
     for req in requests:
         req.num_computed_tokens = req.num_tokens
         scheduler.requests[req.request_id] = req
-        scheduler.running.append(req)
+        scheduler.running[req.request_id] = req
         req.status = RequestStatus.RUNNING
 
     scheduler_output = SchedulerOutput(
@@ -407,7 +407,7 @@ def test_stop_via_update_from_output():
 
     # Verify first request stopped on custom token
     assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == requests[1].request_id
+    assert list(scheduler.running.values())[0].request_id == requests[1].request_id
     assert requests[0].status == RequestStatus.FINISHED_STOPPED
     assert requests[0].stop_reason == 42
     assert requests[0].request_id in scheduler.finished_req_ids
@@ -420,7 +420,7 @@ def test_stop_via_update_from_output():
     for req in requests:
         req.num_computed_tokens = req.num_tokens
         scheduler.requests[req.request_id] = req
-        scheduler.running.append(req)
+        scheduler.running[req.request_id] = req
         req.status = RequestStatus.RUNNING
 
     scheduler_output = SchedulerOutput(
@@ -454,7 +454,7 @@ def test_stop_via_update_from_output():
 
     # Verify first request stopped due to length
     assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == requests[1].request_id
+    assert list(scheduler.running.values())[0].request_id == requests[1].request_id
     assert requests[0].status == RequestStatus.FINISHED_LENGTH_CAPPED
     assert requests[0].request_id in scheduler.finished_req_ids
     assert list(requests[0].output_token_ids) == [10, 11]  # Truncated to max_tokens
@@ -466,7 +466,7 @@ def test_stop_via_update_from_output():
     requests[0].sampling_params.ignore_eos = True
     requests[0].num_computed_tokens = requests[0].num_tokens
     scheduler.requests[requests[0].request_id] = requests[0]
-    scheduler.running.append(requests[0])
+    scheduler.running[requests[0].request_id] = requests[0]
 
     scheduler_output = SchedulerOutput(
         scheduled_new_reqs=[],
@@ -689,7 +689,7 @@ def test_preempt_during_execution():
     # of the second request because the KV cache is full.
     _ = scheduler.schedule()
     assert len(scheduler.running) == 1
-    assert scheduler.running[0] == requests[0]
+    assert list(scheduler.running.values())[0] == requests[0]
     assert requests[1].status == RequestStatus.PREEMPTED
 
     model_runner_output1 = ModelRunnerOutput(
@@ -767,7 +767,7 @@ def test_schedule_spec_decoding_stats(spec_tokens, output_tokens, expected):
     scheduler.update_draft_token_ids(draft_token_ids)
 
     for i in range(len(requests)):
-        running_req = scheduler.running[i]
+        running_req = scheduler.running[requests[i].request_id]
         # The prompt token
         assert running_req.num_computed_tokens == 1
         # The prompt token and the sampled token
@@ -1342,8 +1342,8 @@ def test_kv_connector_handles_preemption(use_ec_connector, ec_role):
 
 def make_output(scheduler: Scheduler):
     return ModelRunnerOutput(
-        req_ids=[req.request_id for req in scheduler.running],
-        req_id_to_index={req.request_id: i for i, req in enumerate(scheduler.running)},
+        req_ids=[req.request_id for req in scheduler.running.values()],
+        req_id_to_index={req.request_id: i for i, req in enumerate(scheduler.running.values())},
         sampled_token_ids=[np.array([1000])] * len(scheduler.running),
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1778,6 +1778,7 @@ def test_priority_scheduling_preemption():
         priorities=[0],  # High priority
         arrival_times=[3.0],
         num_tokens=30,  # Large enough to require significant memory
+        starting_idx=2,  # Must use unique ID to avoid collision with requests 0,1
     )[0]
 
     scheduler.add_request(high_priority_request)
@@ -1799,13 +1800,13 @@ def test_priority_scheduling_preemption():
         output2 = scheduler.schedule()
         assert len(output2.scheduled_new_reqs) == 1
         # High priority request
-        assert output2.scheduled_new_reqs[0].req_id == "0"
+        assert output2.scheduled_new_reqs[0].req_id == "2"
     else:
         # No preemption needed - all requests fit
         # This is also valid behavior if memory allows
         assert len(output.scheduled_new_reqs) == 1
         # High priority request
-        assert output.scheduled_new_reqs[0].req_id == "0"
+        assert output.scheduled_new_reqs[0].req_id == "2"
 
 
 def test_priority_scheduling_no_preemption_when_space_available():
@@ -1839,7 +1840,7 @@ def test_priority_scheduling_no_preemption_when_space_available():
 
     # Add high-priority request
     high_priority_request = create_requests_with_priority(
-        num_requests=1, priorities=[0], arrival_times=[3.0], num_tokens=30
+        num_requests=1, priorities=[0], arrival_times=[3.0], num_tokens=30, starting_idx=2
     )[0]
 
     scheduler.add_request(high_priority_request)
@@ -2850,14 +2851,14 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # Just one request should be running.
     output = scheduler.schedule()
-    scheduled_tokens = output.num_scheduled_tokens[scheduler.running[0].request_id]
+    scheduled_tokens = output.num_scheduled_tokens[list(scheduler.running.values())[0].request_id]
     assert scheduled_tokens == NUM_TOKENS
     assert len(scheduler.running) == 1
     assert len(scheduler.waiting) == 1
 
     # Should have called update_state_after_alloc for external load
     scheduler.ec_connector.update_state_after_alloc.assert_called_with(
-        scheduler.running[0], 0
+        list(scheduler.running.values())[0], 0
     )
     scheduler.ec_connector.update_state_after_alloc.reset_mock()
 
@@ -2869,14 +2870,14 @@ def test_ec_connector_unable_to_allocate(use_kv_connector):
 
     # Just one request should be running.
     output = scheduler.schedule()
-    scheduled_tokens = output.num_scheduled_tokens[scheduler.running[0].request_id]
+    scheduled_tokens = output.num_scheduled_tokens[list(scheduler.running.values())[0].request_id]
     assert scheduled_tokens == NUM_TOKENS
     assert len(scheduler.running) == 1
     assert len(scheduler.waiting) == 0
 
     # update_state_after_alloc should be called for loading external cache
     scheduler.ec_connector.update_state_after_alloc.assert_called_with(
-        scheduler.running[0], 0
+        list(scheduler.running.values())[0], 0
     )
     scheduler.ec_connector.update_state_after_alloc.reset_mock()
 
@@ -3086,7 +3087,7 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
     ## Resumed tokens include 94 prompt tokens and 2 decoded tokens
     assert len(scheduled_cached_reqs.resumed_req_token_ids[0]) == 96
     assert scheduled_cached_reqs.resumed_req_token_ids[0][95] == 100
-    assert scheduler.running[0].request_id == request_low.request_id
+    assert list(scheduler.running.values())[0].request_id == request_low.request_id
     assert request_high.request_id in output.finished_req_ids
 
     ## Encoder-cache-specific checks:
